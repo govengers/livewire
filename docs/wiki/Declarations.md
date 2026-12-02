@@ -263,6 +263,7 @@ A loader or handler returns livewire's refusals or an `*auth.Error`; anything el
 | `livewire.ForbiddenField(name)` | 403 `forbidden_field` |
 | `livewire.NotFound()` | 404 `not_found` |
 | `livewire.Conflict()` | 409 `conflict` |
+| `livewire.ConflictBecause(reason)` | 409 `conflict`, the message is the reason (D98) |
 | `livewire.InProgress()` | 409 `in_progress` |
 | `*auth.Error`, `auth.ErrUnauthenticated`, `auth.ErrForbidden` | 401 `unauthenticated`, 403 `forbidden`, ... |
 

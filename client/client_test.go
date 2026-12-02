@@ -148,6 +148,10 @@ func TestRefusalsAreErrors(t *testing.T) {
 		{"unauthenticated", http.StatusUnauthorized, ``, client.Error{Status: 401, Code: livewire.CodeUnauthenticated, Message: "unauthenticated"}},
 		{"forbidden", http.StatusForbidden, ``, client.Error{Status: 403, Code: livewire.CodeForbidden, Message: "forbidden"}},
 		{"a conflict", http.StatusConflict, ``, client.Error{Status: 409, Code: livewire.CodeConflict, Message: "conflict"}},
+		{
+			"a conflict with its reason", http.StatusConflict, `{"code":"conflict","message":"the role is in use"}`,
+			client.Error{Status: 409, Code: livewire.CodeConflict, Message: "the role is in use"},
+		},
 		{"a bad request", http.StatusBadRequest, ``, client.Error{Status: 400, Code: livewire.CodeInvalidRequest, Message: "invalid_request"}},
 	}
 	for _, testCase := range testCases {

@@ -45,6 +45,9 @@ type Attachment struct {
 	Content string `json:"content"`
 }
 
+// TakenTitle is the title whose note create answers a conflict with its reason.
+const TakenTitle = "taken"
+
 // FailingContent is the attachment whose upload fails with an internal error.
 const FailingContent = "fail"
 
@@ -155,6 +158,9 @@ func (f *Fixture) list(context.Context, *query.ListQuery) (*livewire.Page[Note],
 }
 
 func (f *Fixture) create(_ context.Context, _ *livewire.NoParameters, body *CreateNote) (*Note, error) {
+	if body.Title == TakenTitle {
+		return nil, livewire.ConflictBecause("a note has this title")
+	}
 	note := Note{ID: uuid.Must(uuid.NewV7()), Title: body.Title, Secret: body.Secret}
 	f.mutex.Lock()
 	defer f.mutex.Unlock()

@@ -77,6 +77,8 @@ type testbed struct {
 	secretRuns atomic.Int64
 	// cancelCall, when set, is what "cancelGadget" calls before it fails: its caller went away.
 	cancelCall atomic.Pointer[context.CancelFunc]
+	// failReason, when set, is the reason "failGadget"'s conflict gives, wrapped as a service wraps it.
+	failReason atomic.Pointer[string]
 	// versions are the versions of the documents, by id; historyQueries what the History
 	// loader was asked.
 	versionMutex    sync.Mutex
@@ -552,6 +554,9 @@ func (b *testbed) failGadget() *livewire.Mutation {
 	return livewire.NewMutation("failGadget", http.MethodPost, "/gadgets/fail", &livewire.MutationOptions[livewire.NoParameters, livewire.NoBody, livewire.NoContent]{
 		Check: authorization.HasRole(roleWriter),
 		Handle: func(context.Context, *livewire.NoParameters, *livewire.NoBody) (*livewire.NoContent, error) {
+			if reason := b.failReason.Load(); reason != nil {
+				return nil, fmt.Errorf("fail gadget: %w", livewire.ConflictBecause(*reason))
+			}
 			return nil, livewire.Conflict()
 		},
 	})

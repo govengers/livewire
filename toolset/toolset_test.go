@@ -173,6 +173,8 @@ func TestRefusalsAreTheAPIsAndRunNothing(t *testing.T) {
 	refusal(t, err, livewire.CodeInvalidRequest)
 	require.Len(t, fixture.Notes(), 1)
 	require.Empty(t, fixture.Audit())
+	_, err = tools.Call(toolfixture.User(t.Context()), "createNote", json.RawMessage(`{"body":{"title":"`+toolfixture.TakenTitle+`"}}`), toolset.CallOptions{})
+	require.Equal(t, &toolset.Error{Code: livewire.CodeConflict, Message: "a note has this title"}, err, "a conflict's reason reaches the agent")
 
 	_, err = tools.Call(toolfixture.Admin(t.Context()), "deleteNote", json.RawMessage(`{"id":"`+note+`"}`), toolset.CallOptions{})
 	require.NoError(t, err)
