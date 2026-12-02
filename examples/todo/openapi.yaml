@@ -10,7 +10,7 @@
             }
           }
         },
-        "description": "The one error body, its code from the closed set (design section 3); the message of a conflict may be the handler's reason (D98)."
+        "description": "The one error body, its code from the closed set (design section 3)."
       }
     },
     "schemas": {

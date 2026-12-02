@@ -139,6 +139,22 @@ func TestCallRefusals(t *testing.T) {
 	require.Equal(t, int64(2), bed.transactor.rollbacks.Load(), "the refusing and the panicking handler rolled back; the others never began")
 }
 
+func TestAConflictsReasonIsItsMessageAloneAndInABatch(t *testing.T) {
+	bed := newTestbed(t, nil)
+	reason := "the gadget is in use"
+	bed.failReason.Store(&reason)
+	socket := bed.dial("ada")
+
+	single := socket.call("failGadget", nil, nil, "")
+	require.Equal(t, http.StatusConflict, single.Status)
+	require.Equal(t, &livewire.ErrorBody{Code: livewire.CodeConflict, Message: reason}, single.Error)
+
+	batch := []livewire.BatchCall{{Target: "createGadget", Body: mustJSON(map[string]string{"name": "Anchor"})}, {Target: "failGadget"}}
+	refused := socket.response(socket.sendFrame(livewire.RequestFrame{Operation: livewire.OperationBatch, Body: mustJSON(batch), IdempotencyKey: firstKey}))
+	require.Equal(t, http.StatusConflict, refused.Status)
+	require.Equal(t, &livewire.ErrorBody{Code: livewire.CodeConflict, Message: reason, Fields: map[string]string{"calls.1": "conflict"}}, refused.Error)
+}
+
 func TestBatchIsAllOrNothing(t *testing.T) {
 	bed := newTestbed(t, nil)
 	socket := bed.dial("ada")

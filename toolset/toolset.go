@@ -292,7 +292,7 @@ func onBehalf(ctx context.Context, agent string) context.Context {
 }
 
 // Error is a refusal of a tool call: a code of livewire's closed set or CodeDeclined or
-// CodeTooLarge, a message safe to show (fixed per code, or the Toolset's own), and the
+// CodeTooLarge, a message safe to show (fixed per code or a conflict's reason (D98), or the Toolset's own), and the
 // offending parameters or body fields. Match it with errors.As.
 type Error struct {
 	Code    livewire.Code     `json:"code"`
@@ -310,8 +310,8 @@ func (e *Error) Error() string {
 	return strings.TrimSuffix(text.String(), ";")
 }
 
-// errorOf maps an engine error to its refusal: the closed code and fixed message of
-// livewire.ResponseFor, a 500 without its text.
+// errorOf maps an engine error to its refusal: the closed code and the fixed message, or a
+// conflict's reason (D98), of livewire.ResponseFor, a 500 without its text.
 func errorOf(err error) *Error {
 	if refused, ok := errors.AsType[*Error](err); ok {
 		return refused
