@@ -5,6 +5,7 @@ import (
 	"maps"
 	"net/http"
 	"reflect"
+	"strings"
 
 	"github.com/govengers/auth"
 
@@ -33,7 +34,8 @@ const (
 )
 
 // ErrorBody is the one JSON error shape of every REST response and socket error. Message
-// is fixed per code and safe to show; Fields names the offending parameters or body fields
+// is fixed per code, except a conflict's from ConflictBecause, which is the handler's reason
+// (D98), and safe to show; Fields names the offending parameters or body fields
 // (nested ones as a dotted path) with a fixed text per fault.
 type ErrorBody struct {
 	Code    Code              `json:"code"`
@@ -43,7 +45,7 @@ type ErrorBody struct {
 
 // Error is a refusal the core or a handler answers with its status and body. Only the
 // constructors below build one, so the code is from the closed set and the message is the
-// code's fixed text. Match it with errors.As.
+// code's fixed text or ConflictBecause's reason. Match it with errors.As.
 type Error struct {
 	status int
 	body   ErrorBody
@@ -77,6 +79,20 @@ func NotFound() *Error {
 // version).
 func Conflict() *Error {
 	return newError(http.StatusConflict, CodeConflict, nil)
+}
+
+// ConflictBecause is Conflict whose message is the handler's reason, why the write contradicts
+// the current state, worded for the person who sent it (D98): "the change breaks the role
+// implementer in project Website". The code stays conflict, so a client that switches on it
+// is unchanged, and the reason reaches every client as the message. It is shown as it is:
+// it names nothing the caller may not learn and never carries a cause's text. A blank reason
+// answers as Conflict.
+func ConflictBecause(reason string) *Error {
+	conflict := Conflict()
+	if strings.TrimSpace(reason) != "" {
+		conflict.body.Message = reason
+	}
+	return conflict
 }
 
 // InProgress is the 409 of a replayed idempotency key whose first call has not finished

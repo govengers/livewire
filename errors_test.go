@@ -30,6 +30,7 @@ func TestResponseFor(t *testing.T) {
 	}{
 		{name: "not found", err: livewire.NotFound(), status: http.StatusNotFound, code: livewire.CodeNotFound},
 		{name: "conflict", err: livewire.Conflict(), status: http.StatusConflict, code: livewire.CodeConflict},
+		{name: "conflict with a reason", err: livewire.ConflictBecause("the role is in use"), status: http.StatusConflict, code: livewire.CodeConflict},
 		{name: "in progress", err: livewire.InProgress(), status: http.StatusConflict, code: livewire.CodeInProgress},
 		{name: "invalid", err: livewire.Invalid(map[string]string{"name": "required"}), status: http.StatusBadRequest, code: livewire.CodeInvalidRequest, wantFields: map[string]string{"name": "required"}},
 		{name: "forbidden field", err: livewire.ForbiddenField("secret"), status: http.StatusForbidden, code: livewire.CodeForbiddenField, wantFields: map[string]string{"secret": "forbidden"}},
@@ -101,6 +102,17 @@ func TestResponseForCopiesQueryFields(t *testing.T) {
 	_, again := livewire.ResponseFor(source)
 	source.Fields["where"] = "mutated afterwards"
 	require.Equal(t, map[string]string{"where": "x"}, again.Fields, "a later change to the source does not reach the body")
+}
+
+func TestConflictBecauseCarriesTheReasonAsTheMessage(t *testing.T) {
+	status, body := livewire.ResponseFor(fmt.Errorf("update factory: %w", livewire.ConflictBecause("the change breaks the role implementer")))
+	require.Equal(t, http.StatusConflict, status)
+	require.Equal(t, livewire.ErrorBody{Code: livewire.CodeConflict, Message: "the change breaks the role implementer"}, body)
+
+	_, blank := livewire.ResponseFor(livewire.ConflictBecause(" "))
+	_, plain := livewire.ResponseFor(livewire.Conflict())
+	require.Equal(t, plain, blank, "a blank reason answers as Conflict")
+	require.Equal(t, "the request conflicts with the current state", plain.Message, "Conflict keeps its fixed text")
 }
 
 func TestErrorText(t *testing.T) {

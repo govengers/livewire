@@ -52,7 +52,7 @@ func renderOpenAPI(api *model, options OpenAPIOptions) ([]byte, error) {
 	components := object{
 		"schemas": document.schemas,
 		"responses": object{"Error": object{
-			"description": "The one error body, its code from the closed set (design section 3).",
+			"description": "The one error body, its code from the closed set (design section 3); the message of a conflict may be the handler's reason (D98).",
 			"content":     object{"application/json": object{"schema": document.library(reflect.TypeFor[livewire.ErrorBody]())}},
 		}},
 	}
