@@ -153,20 +153,20 @@ func TestExpiredIdentityCacheRunsTheRecordReadFirst(t *testing.T) {
 	bed := newTestbed(t, func(options *livewire.EngineOptions) { options.RevalidateInterval = interval })
 	bed.world.put(gadget{ID: "own", Name: "Mine", Group: "owned-ada"})
 	socket := bed.dial("ada")
-	identified := time.Now()
 	subscribed(t, socket.do(livewire.OperationSubscribe, "gadgets.presence", map[string]string{"key": "own"}, nil))
 	socket.push()
 
 	bed.identities.fail(errTestConnectionLost) // the tick's revalidation fails and keeps the old identity
+	identified := time.Now()                   // at the latest: a tick before may have asked once more
 	require.Eventually(t, func() bool {
 		return outcomeWith(bed, livewire.OutcomeRevalidate, func(outcome livewire.Outcome) bool { return outcome.Status == http.StatusInternalServerError })
 	}, frameWait, time.Millisecond)
-	bed.identities.fail(nil)
-	bed.identities.setFor("ada", person("bob", roleReader)) // who does not own the record
 	require.Eventually(t, func() bool { return time.Since(identified) > interval+10*time.Millisecond }, frameWait, time.Millisecond, "the identity cache expired")
 
 	block := make(chan struct{})
 	bed.world.block.Store(&block) // holds every record read, so a presence push without one would go out first
+	bed.identities.fail(nil)
+	bed.identities.setFor("ada", person("bob", roleReader)) // who does not own the record
 	require.NoError(t, bed.presences.Join(t.Context(), &livewire.Presence{Socket: "elsewhere", Display: "Eve", Target: "gadgets", Key: "own", UpdatedAt: time.Now()}))
 	socket.noPush(100 * time.Millisecond)
 	bed.world.block.Store(nil)

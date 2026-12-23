@@ -81,9 +81,9 @@ var errTenantChanged = &auth.Error{Kind: auth.ErrForbidden, Reason: "the tenant 
 // subscribe opens a subscription: the response and the first push are queued together, so
 // the wire order is response, first push, then every later change. The op's in-flight slot
 // is released before either is queued.
-func (s *socket) subscribe(ctx context.Context, frame *RequestFrame, release func()) {
+func (s *socket) subscribe(ctx context.Context, frame *RequestFrame, required uint64, release func()) {
 	unit := startUnit(OutcomeSubscribe, OperationSubscribe, frame.Target)
-	opening := &installation{socket: s, frameID: frame.ID, request: readRequestOf(frame), release: release}
+	opening := &installation{socket: s, frameID: frame.ID, request: readRequestOf(frame), required: required, release: release}
 	err := s.engine.inSlot(ctx, func() error { return opening.install(ctx) })
 	if opening.subscription != nil {
 		unit.subscription = opening.subscription.id
@@ -96,11 +96,13 @@ func (s *socket) subscribe(ctx context.Context, frame *RequestFrame, release fun
 }
 
 // installation carries a subscribe from its frame to the published subscription; resolved
-// and subscription are set as far as it got, release frees the op's in-flight slot.
+// and subscription are set as far as it got, release frees the op's in-flight slot; required is
+// the socket's from before the subscribe was identified.
 type installation struct {
 	socket       *socket
 	frameID      string
 	request      ReadRequest
+	required     uint64
 	release      func()
 	resolved     *resolvedRead
 	subscription *subscription
@@ -140,6 +142,9 @@ func (i *installation) install(ctx context.Context) (err error) {
 		return err
 	}
 	published = true
+	if !i.socket.accept(auth.IdentityFrom(ctx), i.required, func() {}) {
+		liveSubscription.markIdentityChanged() // dropped or replaced since the subscribe was identified: read again
+	}
 	return nil
 }
 
@@ -488,31 +493,46 @@ func (s *subscription) rerunWith(marks rerunMarks) {
 	ctx, finish := s.socket.engine.begin(s.ctx, unit)
 	defer finish()
 	ctx = withQueryWait(ctx)
-	identity, err := s.socket.rerunIdentity(ctx)
+	identity, required, err := s.socket.rerunIdentity(ctx)
 	if errors.Is(err, errIdentityGone) {
 		return
 	}
-	var resolved *resolvedRead
-	var next *view
-	if err == nil {
-		ctx = auth.WithIdentity(ctx, identity)
-		marks.record = marks.record || s.recordReadIdentity() != identity
-		resolved, next, err = s.read(ctx, marks.record)
+	if err != nil { // whatever its status: the source failed, nobody refused the read
+		if !s.isOver() {
+			s.retryLater(marks)
+			s.socket.engine.observe(ctx, unit.readOutcome(ctx, nil, err))
+		}
+		return
 	}
+	ctx = auth.WithIdentity(ctx, identity)
+	marks.record = marks.record || s.recordReadIdentity() != identity
+	resolved, next, err := s.read(ctx, marks.record)
 	if s.isOver() {
 		return // the socket or subscription ended during the read: nothing to report or retry
 	}
-	if err == nil && marks.record {
-		s.recordReadUnder(identity)
+	var refusal json.RawMessage // made before the lock: an application's error may call the engine
+	if err != nil && statusOf(err) < http.StatusInternalServerError {
+		_, body := ResponseFor(err)
+		refusal, _ = json.Marshal(body) //nolint:errchkjson // an ErrorBody always marshals
 	}
-	switch {
-	case err == nil:
-		s.settle(next, marks.snapshot)
-	case statusOf(err) < http.StatusInternalServerError:
-		s.endWithError(err)
-	default:
-		s.retryLater(marks)
+	announce := func() {}
+	accepted := s.socket.accept(identity, required, func() {
+		switch {
+		case err == nil:
+			if marks.record {
+				s.recordReadUnder(identity)
+			}
+			s.settle(next, marks.snapshot)
+		case refusal != nil:
+			announce = s.refuse(refusal)
+		default:
+			s.retryLater(marks)
+		}
+	})
+	if !accepted { // the identity was dropped or replaced during the read: its result counts for nothing
+		s.markAgain(marks)
 	}
+	announce()
 	s.socket.engine.observe(ctx, unit.readOutcome(ctx, resolved, err))
 }
 
@@ -660,26 +680,36 @@ func (s *subscription) pushContent(current, delivered *view) (PushKind, json.Raw
 	return PushListChange, payload
 }
 
-// endWithError ends the subscription with an error push carrying the refusal's body. It
-// marks the subscription ended and takes the last sequence number in one step, so no push
-// can follow the error.
-func (s *subscription) endWithError(err error) {
-	_, body := ResponseFor(err)
-	payload, _ := json.Marshal(body) //nolint:errchkjson // an ErrorBody always marshals
+// refuse ends the subscription with an error push of payload, the refusal's body. It marks the
+// subscription ended and takes the last sequence number in one step, so no push can follow
+// the error. The work that takes other locks, the push included, is returned, to run once the
+// socket's lock is free.
+func (s *subscription) refuse(payload json.RawMessage) (announce func()) {
 	s.mutex.Lock()
 	if s.ended {
 		s.mutex.Unlock()
-		return
+		return func() {}
 	}
 	s.sequence++
 	encoded, encodeError := encodePush(s.id, s.sequence, PushError, payload)
 	cleanUp := s.markEndedLocked()
 	s.mutex.Unlock()
-	s.socket.removeSubscription(s.id)
-	cleanUp()
-	if encodeError == nil {
-		s.socket.enqueue(encoded)
+	return func() {
+		s.socket.removeSubscription(s.id)
+		cleanUp()
+		if encodeError == nil {
+			s.socket.enqueue(encoded)
+		}
 	}
+}
+
+// markAgain asks for another re-run at once that owes marks too.
+func (s *subscription) markAgain(marks rerunMarks) {
+	s.mutex.Lock()
+	s.resynchronize = s.resynchronize || marks.snapshot
+	s.recordDue = s.recordDue || marks.record
+	s.mutex.Unlock()
+	s.markDirty()
 }
 
 // retryLater re-runs a failed subscription after a backoff with its one timer; a snapshot

@@ -930,6 +930,24 @@ const systemClock: Clock = {
   clearTimeout: (handle) => clearTimeout(handle as ReturnType<typeof setTimeout>),
 }
 
+/** Why a waiting reconnect need not wait longer: the network is back, or the page is on screen again. */
+type WakeReason = 'online' | 'visible'
+
+/** Calls wake when the browser is online again or the page becomes visible, until the result is called; without a page (bun, Node, a worker) never. */
+function watchPage(wake: (reason: WakeReason) => void): () => void {
+  if (typeof window === 'undefined' || typeof document === 'undefined') return () => {}
+  const online = (): void => wake('online')
+  const visibility = (): void => {
+    if (document.visibilityState === 'visible') wake('visible')
+  }
+  window.addEventListener('online', online)
+  document.addEventListener('visibilitychange', visibility)
+  return () => {
+    window.removeEventListener('online', online)
+    document.removeEventListener('visibilitychange', visibility)
+  }
+}
+
 export interface LiveOptions {
   /** The socket's URL, "wss://example.com/api/v1/socket", or a function that answers it on every connect. */
   url: string | (() => string)
@@ -944,9 +962,9 @@ export interface LiveOptions {
   identity?: () => string
   /** Called on close code 4401 (the identity is gone), right after the connection ended. */
   onUnauthorized?: () => void
-  /** Gets what an application callback threw (a status listener, a listener's end, onUnauthorized); without it the error is thrown again in a microtask. */
+  /** Gets what an application callback threw (a status listener, a listener's end, onUnauthorized), and what the URL function or the WebSocket threw on a reconnect; without it the error is thrown again in a microtask. */
   onError?: (error: unknown) => void
-  /** The first reconnect delay in ms (default 1000), doubling up to maximumReconnectDelay (default 30000), with jitter. */
+  /** The first reconnect delay in ms (default 1000), doubling up to maximumReconnectDelay (default 30000), with jitter. It also bounds the wait after the browser is online again or the page visible. */
   reconnectDelay?: number
   maximumReconnectDelay?: number
   /** How often a ping goes out in ms (default 25000); a socket silent for two intervals is closed and reconnected. */
@@ -1060,7 +1078,8 @@ export interface LiveCallOptions<Response> extends RequestOptions {
 
 /**
  * The socket of one identity (section 4, D66): requests answered by id within a deadline,
- * subscriptions with their pushes applied, reconnects with backoff and every subscription and
+ * subscriptions with their pushes applied, reconnects with backoff (a waiting one runs early when
+ * the page becomes visible or the browser is online again) and every subscription and
  * presence restored after one. It never changes identity: an identity change, a 4401 or end()
  * ends it for good, and the application makes a new one. Nothing connects before the first
  * request.
@@ -1085,6 +1104,11 @@ export class LiveConnection {
   private lastCall = 0
   private attempt = 0
   private reconnectTimer: unknown
+  /** Stops watching the page; set from a lost socket until the next one is open. */
+  private unwatchPage: (() => void) | undefined
+  /** The earlier reconnect a wake added; whichever of the two is due first cancels the other. */
+  private wakeTimer: unknown
+  private lastConnect = 0
   private pingTimer: unknown
   private lastMessage = 0
 
@@ -1141,6 +1165,7 @@ export class LiveConnection {
     if (this.isEnded) return
     this.isEnded = true
     this.cancelReconnect()
+    this.stopWatching()
     const socket = this.socket
     if (socket !== undefined) {
       this.detach(socket)
@@ -1334,7 +1359,41 @@ export class LiveConnection {
 
   private cancelReconnect(): void {
     this.clock.clearTimeout(this.reconnectTimer)
-    this.reconnectTimer = undefined
+    this.clock.clearTimeout(this.wakeTimer)
+    this.reconnectTimer = this.wakeTimer = undefined
+  }
+
+  /** The waiting reconnect. A URL function or a WebSocket that throws is a failed connect: reported, and tried again later. */
+  private readonly reconnect = (): void => {
+    this.cancelReconnect()
+    try {
+      this.connect()
+    } catch (error) {
+      this.notify(() => { throw error })
+      if (this.socket === undefined && !this.ended) this.closed(1006, 1000) // a pause even at reconnectDelay 0: nothing here waits for a network
+    }
+  }
+
+  /**
+   * The network is back or the page is visible again: a waiting reconnect runs now instead of at
+   * the end of its delay, and the delays start small again. After 'online' it is spread over
+   * reconnectDelay, since everybody behind one network comes back at the same moment. The
+   * added connect stays reconnectDelay behind the last one, so a page that flips between hidden
+   * and visible adds no load; the waiting one keeps its time. A
+   * socket that is opening is left alone; if it fails, the next delay is a small one.
+   */
+  private wake(reason: WakeReason): void {
+    this.attempt = Math.min(this.attempt, 1)
+    if (this.reconnectTimer === undefined || this.wakeTimer !== undefined) return
+    const initial = this.options.reconnectDelay ?? 1000
+    const spread = reason === 'online' ? initial * (this.options.random ?? Math.random)() : 0
+    const apart = initial - (this.clock.now() - this.lastConnect)
+    this.wakeTimer = this.clock.setTimeout(this.reconnect, Math.min(Math.max(spread, apart), initial)) // never more than initial, whatever the computer's clock did meanwhile
+  }
+
+  private stopWatching(): void {
+    this.unwatchPage?.()
+    this.unwatchPage = undefined
   }
 
   /** Sends a request and answers its response: refused it rejects with an ApiError, unanswered within requestTimeout, aborted or lost with the socket with a NetworkError, on an ended connection with an EndedError. */
@@ -1409,7 +1468,8 @@ export class LiveConnection {
     this.checkIdentity()
     if (this.ended) return
     this.setStatus(this.attempt === 0 ? 'connecting' : 'reconnecting')
-    if (this.ended) return // a status listener ended it: no socket
+    if (this.ended || this.socket !== undefined) return // a status listener ended it, or its request connected already
+    this.lastConnect = this.clock.now()
     const url = typeof this.options.url === 'function' ? this.options.url() : this.options.url
     const SocketClass = this.options.WebSocket ?? (globalThis.WebSocket as unknown as new (url: string) => WebSocketLike)
     const socket = new SocketClass(url)
@@ -1430,6 +1490,7 @@ export class LiveConnection {
     this.checkIdentity()
     if (this.ended) return
     this.attempt = 0
+    this.stopWatching()
     this.setStatus('open')
     this.lastMessage = this.clock.now()
     for (const entry of this.outbox.splice(0)) {
@@ -1471,7 +1532,7 @@ export class LiveConnection {
    * A socket closed: every answer it owed is lost, the subscriptions and presences start over on
    * the next socket, requests queued for it wait for that socket. A 4401 ends the connection.
    */
-  private closed(code: number): void {
+  private closed(code: number, minimumDelay = 0): void {
     if (code === CloseCode.identityGone) {
       // The identity is gone: end first (everything owed fails with EndedError), then tell the application.
       this.end()
@@ -1493,14 +1554,14 @@ export class LiveConnection {
     for (const request of lost) request.reject(error)
     if (!this.needed()) {
       this.attempt = 0
+      this.stopWatching()
       this.setStatus('idle')
       return
     }
+    // Before the status listeners run: a request one of them makes waits for this reconnect, and one that ends the connection ends it.
+    this.unwatchPage ??= watchPage((reason) => this.wake(reason))
+    this.reconnectTimer = this.clock.setTimeout(this.reconnect, Math.max(minimumDelay, this.reconnectDelay(code)))
     this.setStatus('reconnecting')
-    this.reconnectTimer = this.clock.setTimeout(() => {
-      this.reconnectTimer = undefined
-      this.connect()
-    }, this.reconnectDelay(code))
   }
 
   /** A going-away close (a deploy) reconnects at once with jitter, so the clients spread out; any other doubles the delay. */

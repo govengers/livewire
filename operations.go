@@ -80,6 +80,7 @@ var frameKinds = map[Operation]OutcomeKind{
 func (s *socket) run(ctx context.Context, frame *RequestFrame, release func()) {
 	unit := startUnit(OutcomeRequest, frame.Operation, frame.Target)
 	metered := withQueryWait(ctx)
+	required := s.required() // before the lookup: a revocation that overtakes it counts for a subscribe
 	identity, err := s.freshIdentity(metered)
 	if err != nil {
 		s.engine.observe(ctx, unit.outcome(auth.WithIdentity(ctx, s.lastIdentity()), err))
@@ -91,7 +92,7 @@ func (s *socket) run(ctx context.Context, frame *RequestFrame, release func()) {
 	status, payload := http.StatusOK, json.RawMessage(nil)
 	switch frame.Operation {
 	case OperationSubscribe:
-		s.subscribe(ctx, frame, release)
+		s.subscribe(ctx, frame, required, release)
 		return
 	case OperationQuery:
 		payload, err = s.query(ctx, frame)

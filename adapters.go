@@ -80,7 +80,8 @@ type ChangeFeed interface {
 // socket closes with CloseIdentityGone, when the source returns an error matching
 // auth.ErrUnauthenticated (no session, expired, revoked: what session.Guard.Identify
 // returns) or auth.ErrForbidden (a refused refresh), or a nil identity with a nil error. Any
-// other error is a failure of the source: the engine keeps the last identity and retries.
+// other error is a failure of the source: the engine keeps the last identity and retries; a
+// re-run does not use a kept identity that RevalidateAll or RevalidateOwner dropped (D99).
 // The engine also identifies a socket's upgrade with it when no middleware put an identity
 // into the request's context (D97), so it must apply every check the REST authentication
 // applies, and answer ErrForbidden only when the identity may act on nothing any more, never

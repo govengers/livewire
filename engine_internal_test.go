@@ -244,7 +244,7 @@ func TestPresenceReadUnderANewIdentityRunsTheRecordRead(t *testing.T) {
 	require.Contains(t, string(frames[0]), `"kind":"error"`, "no presence push went out under the new identity first")
 }
 
-// TestErrorPushIsTheLastSequence overlaps endWithError with a writer that keeps computing
+// TestErrorPushIsTheLastSequence overlaps refuse with a writer that keeps computing
 // pushes of a changing subscription: no push may carry a sequence after the error's. The
 // overlap is a race, so the test repeats it; the old split of sequence and end failed it.
 func TestErrorPushIsTheLastSequence(t *testing.T) {
@@ -272,7 +272,7 @@ func TestErrorPushIsTheLastSequence(t *testing.T) {
 			}
 		}()
 		<-started
-		ending.endWithError(NotFound())
+		ending.refuse(json.RawMessage(`{"code":"not_found"}`))()
 		<-pushing
 		frames, _ := clientSocket.outbox.take()
 		require.Len(t, frames, 1)
@@ -343,4 +343,29 @@ func TestQueryWaitSumsTheWaitForASlot(t *testing.T) {
 	}
 	require.NoError(t, engine.inSlot(withQueryWait(t.Context()), func() error { return nil }), "a free slot is taken at once")
 	require.Zero(t, queryWaitOf(t.Context()), "no sum without withQueryWait")
+}
+
+// TestAResultIsTakenBeforeARevocationOrNotAtAll pins the lock between a re-run's result and
+// revoke (D99): revoke waits for a commit that began, and none begins afterwards.
+func TestAResultIsTakenBeforeARevocationOrNotAtAll(t *testing.T) {
+	identity := &auth.Identity{Subject: "ada"}
+	clientSocket := &socket{identity: identity, identityIssued: 1, identityAdopted: 1, revalidation: make(chan struct{}, 1)}
+	revoked := make(chan struct{})
+	accepted := clientSocket.accept(identity, 0, func() {
+		go func() {
+			clientSocket.revoke()
+			close(revoked)
+		}()
+		select {
+		case <-revoked:
+			t.Error("the revocation returned while a result was being taken")
+		case <-time.After(20 * time.Millisecond):
+		}
+	})
+	require.True(t, accepted)
+	<-revoked
+
+	clientSocket.identityIssued, clientSocket.identityAdopted = 2, 2 // the fresh lookup answered an equal identity
+	require.False(t, clientSocket.accept(identity, 0, func() { t.Error("a result from before the revocation was taken") }))
+	require.True(t, clientSocket.accept(identity, clientSocket.identityRequired, func() {}))
 }

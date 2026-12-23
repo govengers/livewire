@@ -36,8 +36,8 @@ import (
 // distinct inline filters the live subscriptions of one socket hold, D13; it bounds no
 // filter rows beyond that socket's live ones), QueuedBytesPerSocket 8 MiB, FrameBytes 64 KiB,
 // QueryConcurrency 32 (D52); SocketsPerOwner 0 is unlimited. The intervals default when
-// zero: RevalidateInterval 60 s (D6, the cache of a socket's identity for re-runs and the
-// tick that re-validates every socket), SafetyTickInterval 30 s (the re-run of
+// zero: RevalidateInterval 60 s (D6, the cache of a socket's identity for re-runs, which
+// RevalidateAll and RevalidateOwner drop, and the tick that re-validates every socket), SafetyTickInterval 30 s (the re-run of
 // time-dependent subscriptions), PresenceHeartbeat 30 s and PresenceExpiry 90 s (D37),
 // DeliveryBatchWait 100 ms (the longest a push waits after its first change, so a burst
 // leaves as one push per subscription), RetryInterval 1 s (the first backoff of a failed
@@ -298,7 +298,7 @@ func (e *Engine) tick(ctx context.Context) {
 		case <-e.done:
 			return
 		case <-revalidate.C:
-			work = e.RevalidateAll
+			work = e.revalidateOnTick
 		case <-safety.C:
 			work = e.markTimeDependent
 		case <-presence.C:
@@ -308,6 +308,13 @@ func (e *Engine) tick(ctx context.Context) {
 			e.observeAlone(ctx, startUnit(OutcomeHeartbeat, "", ""), Outcome{Kind: OutcomeHeartbeat, Status: http.StatusInternalServerError, Err: err})
 		}
 	}
+}
+
+// revalidateOnTick asks every socket for a re-validation and, unlike RevalidateAll, leaves
+// the kept identity in use until the answer is there: a source that fails for a moment at a
+// tick costs no push.
+func (e *Engine) revalidateOnTick() {
+	e.eachSocket((*socket).requestRevalidation)
 }
 
 // backoff is the delay before attempt failures+1: base doubling per failure up to
@@ -380,26 +387,32 @@ func (e *Engine) enter() bool {
 // RevalidateAll re-validates the identity of every socket now, through the IdentitySource
 // (section 6, push-driven revocation): a gone identity closes its socket 4401, a changed one
 // re-runs its subscriptions. It returns at once; the checks run on each socket's own
-// goroutine.
+// goroutine. The identity each socket keeps is dropped before it returns (D99): no re-run
+// that takes its identity afterwards uses an older one, and one under way is read again.
+// While the source fails, the socket therefore gets no push; the subscriptions retry. The
+// first read of a subscribe under way is not held back and is read again; a push that already
+// waits for DeliveryBatchWait is not held back.
 func (e *Engine) RevalidateAll() {
-	e.mutex.Lock()
-	open := e.openSockets()
-	e.mutex.Unlock()
-	for _, clientSocket := range open {
-		clientSocket.requestRevalidation()
-	}
+	e.eachSocket((*socket).revoke)
 }
 
 // RevalidateOwner is RevalidateAll for the sockets whose effective or real identity has the
 // owner key (OwnerKey).
 func (e *Engine) RevalidateOwner(key string) {
+	e.eachSocket(func(clientSocket *socket) {
+		if clientSocket.concerns(key) {
+			clientSocket.revoke()
+		}
+	})
+}
+
+// eachSocket calls visit for every open socket, outside e.mutex.
+func (e *Engine) eachSocket(visit func(clientSocket *socket)) {
 	e.mutex.Lock()
 	open := e.openSockets()
 	e.mutex.Unlock()
 	for _, clientSocket := range open {
-		if clientSocket.concerns(key) {
-			clientSocket.requestRevalidation()
-		}
+		visit(clientSocket)
 	}
 }
 
