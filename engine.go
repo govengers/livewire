@@ -389,9 +389,9 @@ func (e *Engine) enter() bool {
 // re-runs its subscriptions. It returns at once; the checks run on each socket's own
 // goroutine. The identity each socket keeps is dropped before it returns (D99): no re-run
 // that takes its identity afterwards uses an older one, and one under way is read again.
-// While the source fails, the socket therefore gets no push; the subscriptions retry. A push
-// that already waits for DeliveryBatchWait and the first read of a subscribe under way are
-// not held back.
+// While the source fails, the socket therefore gets no push; the subscriptions retry. The
+// first read of a subscribe under way is not held back and is read again; a push that already
+// waits for DeliveryBatchWait is not held back.
 func (e *Engine) RevalidateAll() {
 	e.eachSocket((*socket).revoke)
 }

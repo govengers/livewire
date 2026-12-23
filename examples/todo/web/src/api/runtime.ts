@@ -962,7 +962,7 @@ export interface LiveOptions {
   identity?: () => string
   /** Called on close code 4401 (the identity is gone), right after the connection ended. */
   onUnauthorized?: () => void
-  /** Gets what an application callback threw (a status listener, a listener's end, onUnauthorized); without it the error is thrown again in a microtask. */
+  /** Gets what an application callback threw (a status listener, a listener's end, onUnauthorized), and what the URL function or the WebSocket threw on a reconnect; without it the error is thrown again in a microtask. */
   onError?: (error: unknown) => void
   /** The first reconnect delay in ms (default 1000), doubling up to maximumReconnectDelay (default 30000), with jitter. It also bounds the wait after the browser is online again or the page visible. */
   reconnectDelay?: number

@@ -53,7 +53,7 @@ The engine asks the `IdentitySource` (`session.Guard.Identify` for a session, an
 - another identity re-runs every subscription under its rights; one it may not read ends with an error push `forbidden` (D7);
 - any other error keeps the last identity and tries again (but see the calls below).
 
-`Engine.RevalidateOwner(livewire.OwnerKey(identity))` and `RevalidateAll()` re-validate at once instead of at the next tick. They also drop the identity each of these sockets keeps, before they return (D99): no re-run afterwards acts under it, a re-run under way is read again, and while the source fails the socket gets no push until it answers. A push that already waits for `DeliveryBatchWait` and the first read of a subscribe under way are not held back. The todo app does it when a member moves to another workspace:
+`Engine.RevalidateOwner(livewire.OwnerKey(identity))` and `RevalidateAll()` re-validate at once instead of at the next tick. They also drop the identity each of these sockets keeps, before they return (D99): no re-run afterwards acts under it, a re-run under way is read again, and while the source fails the socket gets no push until it answers. Calls that follow each other faster than a read lasts hold these pushes back until they pause. The first read of a subscribe under way is not held back and is read again; a push that already waits for `DeliveryBatchWait` is not held back. The todo app does it when a member moves to another workspace:
 
 <!-- snippet: examples/todo/cmd/todo/application.go#move-member -->
 ```go
