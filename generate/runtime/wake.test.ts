@@ -80,7 +80,7 @@ describe('a page that comes back', () => {
   })
 
   test('the page is watched only while a socket is missing', () => {
-    const { connection, clock, current } = down()
+    const { connection, clock, sockets, current } = down()
     expect(page.listeners()).toBe(2)
     page.visibility('visible')
     clock.advance(0)
@@ -88,6 +88,12 @@ describe('a page that comes back', () => {
     expect(page.listeners()).toBe(0)
     current().end(1006)
     expect(page.listeners()).toBe(2)
+    clock.advance(400)
+    current().end(1006)
+    const before = sockets.length
+    page.visibility('visible')
+    clock.advance(10)
+    expect(sockets).toHaveLength(before + 1) // a later outage is woken, too
     connection.end()
     expect(page.listeners()).toBe(0)
   })
@@ -125,5 +131,77 @@ describe('a page that comes back', () => {
     page.visibility('visible')
     clock.advance(10)
     expect(sockets).toHaveLength(6)
+  })
+
+  test('a wake right before the reconnect is due does not move it back', () => {
+    const { clock, sockets } = down() // the sixth connect is due 120 ms after the fifth failed, 20 of them passed
+    clock.advance(98)
+    const before = sockets.length
+    page.online()
+    clock.advance(2)
+    expect(sockets).toHaveLength(before + 1)
+    clock.advance(300)
+    expect(sockets).toHaveLength(before + 1)
+  })
+
+  test('a status listener that makes a request opens no second socket', () => {
+    for (const heard of ['connecting', 'reconnecting'] as const) {
+      const fakes = fakeSockets()
+      const clock = new FakeClock()
+      const connection = new LiveConnection({ url: 'wss://example.com/socket', WebSocket: fakes.Socket, reconnectDelay: 10, random: () => 0.5, clock })
+      let asked = false
+      connection.onStatus((status) => {
+        if (status !== heard || asked) return
+        asked = true
+        connection.subscribe(parts, { limit: 1 }, { next: () => {}, error: () => {} })
+      })
+      connection.subscribe(parts, {}, { next: () => {}, error: () => {} })
+      expect(fakes.sockets).toHaveLength(1)
+      fakes.current().open()
+      fakes.current().end(1006)
+      expect(fakes.sockets).toHaveLength(1)
+      page.visibility('visible')
+      clock.advance(100)
+      expect(fakes.sockets).toHaveLength(2)
+      connection.end()
+      expect(fakes.sockets.every((socket) => socket.readyState === 3)).toBe(true)
+    }
+  })
+
+  test('a URL function that throws is a failed connect: reported, tried again, and over with end()', () => {
+    let broken = false
+    const reported: unknown[] = []
+    const { connection, clock, sockets, current } = down({ url: () => { if (broken) throw new Error('no address'); return 'wss://example.com/socket' }, onError: (error) => reported.push(error) })
+    broken = true
+    page.visibility('visible')
+    clock.advance(0)
+    expect(sockets).toHaveLength(5)
+    expect(reported).toHaveLength(1)
+    expect(connection.status).toBe('reconnecting')
+    broken = false
+    clock.advance(20)
+    expect(sockets).toHaveLength(6)
+    current().end(1006)
+    broken = true
+    clock.advance(1000)
+    connection.end()
+    expect(page.listeners()).toBe(0)
+    const tries = reported.length
+    clock.advance(1000)
+    expect(reported).toHaveLength(tries)
+  })
+
+  test('a connection nobody needs any more goes idle and stops watching', () => {
+    const fakes = fakeSockets()
+    const clock = new FakeClock()
+    const connection = new LiveConnection({ url: 'wss://example.com/socket', WebSocket: fakes.Socket, reconnectDelay: 10, random: () => 0.5, clock })
+    const subscription = connection.subscribe(parts, {}, { next: () => {}, error: () => {} })
+    fakes.current().end(1006)
+    expect(page.listeners()).toBe(2)
+    subscription.unsubscribe()
+    clock.advance(10)
+    fakes.current().end(1006)
+    expect(connection.status).toBe('idle')
+    expect(page.listeners()).toBe(0)
   })
 })

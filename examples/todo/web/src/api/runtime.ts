@@ -1106,8 +1106,8 @@ export class LiveConnection {
   private reconnectTimer: unknown
   /** Stops watching the page; set from a lost socket until the next one is open. */
   private unwatchPage: (() => void) | undefined
-  /** Whether the waiting reconnect was brought forward already. */
-  private woken = false
+  /** The earlier reconnect a wake added; whichever of the two is due first cancels the other. */
+  private wakeTimer: unknown
   private lastConnect = 0
   private pingTimer: unknown
   private lastMessage = 0
@@ -1359,14 +1359,19 @@ export class LiveConnection {
 
   private cancelReconnect(): void {
     this.clock.clearTimeout(this.reconnectTimer)
-    this.reconnectTimer = undefined
+    this.clock.clearTimeout(this.wakeTimer)
+    this.reconnectTimer = this.wakeTimer = undefined
   }
 
-  private reconnectAfter(delay: number): void {
-    this.reconnectTimer = this.clock.setTimeout(() => {
-      this.reconnectTimer = undefined
+  /** The waiting reconnect. A URL function or a WebSocket that throws is a failed connect: reported, and tried again later. */
+  private readonly reconnect = (): void => {
+    this.cancelReconnect()
+    try {
       this.connect()
-    }, delay)
+    } catch (error) {
+      this.notify(() => { throw error })
+      if (this.socket === undefined && !this.ended) this.closed(1006)
+    }
   }
 
   /**
@@ -1378,13 +1383,11 @@ export class LiveConnection {
    */
   private wake(reason: WakeReason): void {
     this.attempt = Math.min(this.attempt, 1)
-    if (this.reconnectTimer === undefined || this.woken) return
-    this.woken = true
+    if (this.reconnectTimer === undefined || this.wakeTimer !== undefined) return
     const initial = this.options.reconnectDelay ?? 1000
     const spread = reason === 'online' ? initial * (this.options.random ?? Math.random)() : 0
     const apart = initial - (this.clock.now() - this.lastConnect)
-    this.cancelReconnect()
-    this.reconnectAfter(Math.min(Math.max(spread, apart), initial)) // never more than initial, whatever the computer's clock did meanwhile
+    this.wakeTimer = this.clock.setTimeout(this.reconnect, Math.min(Math.max(spread, apart), initial)) // never more than initial, whatever the computer's clock did meanwhile
   }
 
   private stopWatching(): void {
@@ -1464,7 +1467,7 @@ export class LiveConnection {
     this.checkIdentity()
     if (this.ended) return
     this.setStatus(this.attempt === 0 ? 'connecting' : 'reconnecting')
-    if (this.ended) return // a status listener ended it: no socket
+    if (this.ended || this.socket !== undefined) return // a status listener ended it, or its request connected already
     const url = typeof this.options.url === 'function' ? this.options.url() : this.options.url
     const SocketClass = this.options.WebSocket ?? (globalThis.WebSocket as unknown as new (url: string) => WebSocketLike)
     this.lastConnect = this.clock.now()
@@ -1554,11 +1557,10 @@ export class LiveConnection {
       this.setStatus('idle')
       return
     }
-    this.setStatus('reconnecting')
-    if (this.ended) return // a status listener ended it: nothing to wait for
-    this.woken = false
+    // Before the status listeners run: a request one of them makes waits for this reconnect, and one that ends the connection ends it.
     this.unwatchPage ??= watchPage((reason) => this.wake(reason))
-    this.reconnectAfter(this.reconnectDelay(code))
+    this.reconnectTimer = this.clock.setTimeout(this.reconnect, this.reconnectDelay(code))
+    this.setStatus('reconnecting')
   }
 
   /** A going-away close (a deploy) reconnects at once with jitter, so the clients spread out; any other doubles the delay. */
