@@ -218,3 +218,35 @@ export function fakeXMLHttpRequests(): { requests: FakeXMLHttpRequest[]; current
     },
   }
 }
+
+/** A page (window and document) on globalThis until restore(), whose events the test fires. */
+export function fakePage(): { online(): void; visibility(state: 'visible' | 'hidden'): void; listeners(): number; restore(): void } {
+  let listening = 0
+  class Target extends EventTarget {
+    override addEventListener(...parameters: Parameters<EventTarget['addEventListener']>): void {
+      listening++
+      super.addEventListener(...parameters)
+    }
+
+    override removeEventListener(...parameters: Parameters<EventTarget['removeEventListener']>): void {
+      listening--
+      super.removeEventListener(...parameters)
+    }
+  }
+  const page = new Target()
+  const shown = Object.assign(new Target(), { visibilityState: 'visible' })
+  Object.defineProperty(globalThis, 'window', { configurable: true, value: page })
+  Object.defineProperty(globalThis, 'document', { configurable: true, value: shown })
+  return {
+    online: () => void page.dispatchEvent(new Event('online')),
+    visibility: (state) => {
+      shown.visibilityState = state
+      shown.dispatchEvent(new Event('visibilitychange'))
+    },
+    listeners: () => listening,
+    restore: () => {
+      Reflect.deleteProperty(globalThis, 'window')
+      Reflect.deleteProperty(globalThis, 'document')
+    },
+  }
+}
