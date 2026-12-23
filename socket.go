@@ -447,11 +447,25 @@ func (s *socket) revoke() {
 	s.requestRevalidation()
 }
 
-// keeps reports whether identity is still the one the socket's re-runs act as.
-func (s *socket) keeps(identity *auth.Identity) bool {
+// required is the first Identify call whose answer a re-run may act as; revoke raises it, so an
+// unchanged number says that no revocation came in between.
+func (s *socket) required() uint64 {
 	s.mutex.Lock()
 	defer s.mutex.Unlock()
-	return s.identity == identity && s.identityAdopted >= s.identityRequired
+	return s.identityRequired
+}
+
+// accept runs commit unless the identity was dropped or replaced since required was
+// read, and reports whether it ran. It holds the lock revoke takes, so a result is
+// taken before a revocation or not at all; commit may lock a subscription, never the socket.
+func (s *socket) accept(identity *auth.Identity, required uint64, commit func()) bool {
+	s.mutex.Lock()
+	defer s.mutex.Unlock()
+	if s.identity != identity || s.identityRequired != required {
+		return false
+	}
+	commit()
+	return true
 }
 
 // requestRevalidation asks the socket's re-validation goroutine for a fresh identity.
@@ -488,15 +502,16 @@ func (s *socket) revalidateOnce() {
 // rerunIdentity is the identity a re-run acts as: the one validated within
 // RevalidateInterval, else, and after RevalidateAll or RevalidateOwner, a fresh one
 // (section 5, D99).
-func (s *socket) rerunIdentity(ctx context.Context) (*auth.Identity, error) {
+func (s *socket) rerunIdentity(ctx context.Context) (identity *auth.Identity, required uint64, err error) {
 	s.mutex.Lock()
-	identity, identifiedAt := s.identity, s.identifiedAt
-	kept := s.identityAdopted >= s.identityRequired
+	identity, required = s.identity, s.identityRequired
+	kept := s.identityAdopted >= required && time.Since(s.identifiedAt) < s.engine.options.RevalidateInterval
 	s.mutex.Unlock()
-	if kept && time.Since(identifiedAt) < s.engine.options.RevalidateInterval {
-		return identity, nil
+	if kept {
+		return identity, required, nil
 	}
-	return s.freshIdentity(ctx)
+	identity, err = s.freshIdentity(ctx)
+	return identity, required, err
 }
 
 // freshIdentity asks the IdentitySource inside a query slot (D6). A gone identity closes the

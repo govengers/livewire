@@ -109,6 +109,7 @@ type installation struct {
 // install registers, indexes, loads and publishes the subscription; on any exit that did
 // not publish, a panic included, it takes the subscription off the socket and the index.
 func (i *installation) install(ctx context.Context) (err error) {
+	required := i.socket.required()
 	if i.resolved, err = i.socket.engine.resolve(ctx, i.request); err != nil {
 		return err
 	}
@@ -140,6 +141,9 @@ func (i *installation) install(ctx context.Context) (err error) {
 		return err
 	}
 	published = true
+	if !i.socket.accept(auth.IdentityFrom(ctx), required, func() {}) {
+		liveSubscription.markIdentityChanged() // dropped or replaced during the first read: read again
+	}
 	return nil
 }
 
@@ -488,34 +492,41 @@ func (s *subscription) rerunWith(marks rerunMarks) {
 	ctx, finish := s.socket.engine.begin(s.ctx, unit)
 	defer finish()
 	ctx = withQueryWait(ctx)
-	identity, err := s.socket.rerunIdentity(ctx)
+	identity, required, err := s.socket.rerunIdentity(ctx)
 	if errors.Is(err, errIdentityGone) {
 		return
 	}
-	var resolved *resolvedRead
-	var next *view
-	if err == nil {
-		ctx = auth.WithIdentity(ctx, identity)
-		marks.record = marks.record || s.recordReadIdentity() != identity
-		resolved, next, err = s.read(ctx, marks.record)
+	if err != nil { // whatever its status: the source failed, nobody refused the read
+		if !s.isOver() {
+			s.retryLater(marks)
+			s.socket.engine.observe(ctx, unit.readOutcome(ctx, nil, err))
+		}
+		return
 	}
+	ctx = auth.WithIdentity(ctx, identity)
+	marks.record = marks.record || s.recordReadIdentity() != identity
+	resolved, next, err := s.read(ctx, marks.record)
 	if s.isOver() {
 		return // the socket or subscription ended during the read: nothing to report or retry
 	}
-	superseded := identity != nil && !s.socket.keeps(identity)
-	if err == nil && marks.record && !superseded {
-		s.recordReadUnder(identity)
-	}
-	switch {
-	case superseded: // the identity was dropped or changed during the read: its result counts for nothing
+	announce := func() {}
+	accepted := s.socket.accept(identity, required, func() {
+		switch {
+		case err == nil:
+			if marks.record {
+				s.recordReadUnder(identity)
+			}
+			s.settle(next, marks.snapshot)
+		case statusOf(err) < http.StatusInternalServerError:
+			announce = s.refuse(err)
+		default:
+			s.retryLater(marks)
+		}
+	})
+	if !accepted { // the identity was dropped or replaced during the read: its result counts for nothing
 		s.markAgain(marks)
-	case err == nil:
-		s.settle(next, marks.snapshot)
-	case statusOf(err) < http.StatusInternalServerError:
-		s.endWithError(err)
-	default:
-		s.retryLater(marks)
 	}
+	announce()
 	s.socket.engine.observe(ctx, unit.readOutcome(ctx, resolved, err))
 }
 
@@ -663,25 +674,28 @@ func (s *subscription) pushContent(current, delivered *view) (PushKind, json.Raw
 	return PushListChange, payload
 }
 
-// endWithError ends the subscription with an error push carrying the refusal's body. It
-// marks the subscription ended and takes the last sequence number in one step, so no push
-// can follow the error.
-func (s *subscription) endWithError(err error) {
+// refuse ends the subscription with an error push carrying the refusal's body. It marks the
+// subscription ended and takes the last sequence number in one step, so no push can follow
+// the error. The work that takes other locks, the push included, is returned, to run once the
+// socket's lock is free.
+func (s *subscription) refuse(err error) (announce func()) {
 	_, body := ResponseFor(err)
 	payload, _ := json.Marshal(body) //nolint:errchkjson // an ErrorBody always marshals
 	s.mutex.Lock()
 	if s.ended {
 		s.mutex.Unlock()
-		return
+		return func() {}
 	}
 	s.sequence++
 	encoded, encodeError := encodePush(s.id, s.sequence, PushError, payload)
 	cleanUp := s.markEndedLocked()
 	s.mutex.Unlock()
-	s.socket.removeSubscription(s.id)
-	cleanUp()
-	if encodeError == nil {
-		s.socket.enqueue(encoded)
+	return func() {
+		s.socket.removeSubscription(s.id)
+		cleanUp()
+		if encodeError == nil {
+			s.socket.enqueue(encoded)
+		}
 	}
 }
 
