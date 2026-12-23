@@ -502,10 +502,13 @@ func (s *subscription) rerunWith(marks rerunMarks) {
 	if s.isOver() {
 		return // the socket or subscription ended during the read: nothing to report or retry
 	}
-	if err == nil && marks.record {
+	superseded := identity != nil && !s.socket.keeps(identity)
+	if err == nil && marks.record && !superseded {
 		s.recordReadUnder(identity)
 	}
 	switch {
+	case superseded: // the identity was dropped or changed during the read: its result counts for nothing
+		s.markAgain(marks)
 	case err == nil:
 		s.settle(next, marks.snapshot)
 	case statusOf(err) < http.StatusInternalServerError:
@@ -680,6 +683,15 @@ func (s *subscription) endWithError(err error) {
 	if encodeError == nil {
 		s.socket.enqueue(encoded)
 	}
+}
+
+// markAgain asks for another re-run at once that owes marks too.
+func (s *subscription) markAgain(marks rerunMarks) {
+	s.mutex.Lock()
+	s.resynchronize = s.resynchronize || marks.snapshot
+	s.recordDue = s.recordDue || marks.record
+	s.mutex.Unlock()
+	s.markDirty()
 }
 
 // retryLater re-runs a failed subscription after a backoff with its one timer; a snapshot

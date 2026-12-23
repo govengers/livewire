@@ -233,6 +233,7 @@ type socket struct {
 	identifiedAt     time.Time
 	identityIssued   uint64 // the number of the last Identify call started
 	identityAdopted  uint64 // the number of the Identify call the identity came from
+	identityRequired uint64 // re-runs act only as the identity of this Identify call or a later one
 	subscriptions    map[string]*subscription
 	lastSubscription int
 	inFlight         int
@@ -437,6 +438,22 @@ func (s *socket) writeClose(code int, reason string, deadline time.Time) {
 	_ = s.connection.Close() // the close of a hijacked connection reports nothing to act on
 }
 
+// revoke drops the kept identity and asks for a fresh one: no Identify call that started
+// before now answers for a re-run any more (D99).
+func (s *socket) revoke() {
+	s.mutex.Lock()
+	s.identityRequired = s.identityIssued + 1
+	s.mutex.Unlock()
+	s.requestRevalidation()
+}
+
+// keeps reports whether identity is still the one the socket's re-runs act as.
+func (s *socket) keeps(identity *auth.Identity) bool {
+	s.mutex.Lock()
+	defer s.mutex.Unlock()
+	return s.identity == identity && s.identityAdopted >= s.identityRequired
+}
+
 // requestRevalidation asks the socket's re-validation goroutine for a fresh identity.
 func (s *socket) requestRevalidation() {
 	select {
@@ -469,12 +486,14 @@ func (s *socket) revalidateOnce() {
 }
 
 // rerunIdentity is the identity a re-run acts as: the one validated within
-// RevalidateInterval, else a fresh one (section 5).
+// RevalidateInterval, else, and after RevalidateAll or RevalidateOwner, a fresh one
+// (section 5, D99).
 func (s *socket) rerunIdentity(ctx context.Context) (*auth.Identity, error) {
 	s.mutex.Lock()
 	identity, identifiedAt := s.identity, s.identifiedAt
+	kept := s.identityAdopted >= s.identityRequired
 	s.mutex.Unlock()
-	if time.Since(identifiedAt) < s.engine.options.RevalidateInterval {
+	if kept && time.Since(identifiedAt) < s.engine.options.RevalidateInterval {
 		return identity, nil
 	}
 	return s.freshIdentity(ctx)
@@ -483,7 +502,7 @@ func (s *socket) rerunIdentity(ctx context.Context) (*auth.Identity, error) {
 // freshIdentity asks the IdentitySource inside a query slot (D6). A gone identity closes the
 // socket 4401 and returns errIdentityGone (D7); a changed one re-runs every subscription
 // under the new rights; a failure or panic of the source keeps the last identity, and the
-// next op, re-run or tick asks again. Every call is numbered when it starts: an answer older
+// next op, re-run or tick asks again (a re-run does not act as a dropped identity, D99). Every call is numbered when it starts: an answer older
 // than the adopted one is dropped and the newer identity returned; a gone answer closes the
 // socket whatever its number.
 func (s *socket) freshIdentity(ctx context.Context) (*auth.Identity, error) {
