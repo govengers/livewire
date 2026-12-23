@@ -81,9 +81,9 @@ var errTenantChanged = &auth.Error{Kind: auth.ErrForbidden, Reason: "the tenant 
 // subscribe opens a subscription: the response and the first push are queued together, so
 // the wire order is response, first push, then every later change. The op's in-flight slot
 // is released before either is queued.
-func (s *socket) subscribe(ctx context.Context, frame *RequestFrame, release func()) {
+func (s *socket) subscribe(ctx context.Context, frame *RequestFrame, required uint64, release func()) {
 	unit := startUnit(OutcomeSubscribe, OperationSubscribe, frame.Target)
-	opening := &installation{socket: s, frameID: frame.ID, request: readRequestOf(frame), release: release}
+	opening := &installation{socket: s, frameID: frame.ID, request: readRequestOf(frame), required: required, release: release}
 	err := s.engine.inSlot(ctx, func() error { return opening.install(ctx) })
 	if opening.subscription != nil {
 		unit.subscription = opening.subscription.id
@@ -96,11 +96,13 @@ func (s *socket) subscribe(ctx context.Context, frame *RequestFrame, release fun
 }
 
 // installation carries a subscribe from its frame to the published subscription; resolved
-// and subscription are set as far as it got, release frees the op's in-flight slot.
+// and subscription are set as far as it got, release frees the op's in-flight slot; required is
+// the socket's from before the subscribe was identified.
 type installation struct {
 	socket       *socket
 	frameID      string
 	request      ReadRequest
+	required     uint64
 	release      func()
 	resolved     *resolvedRead
 	subscription *subscription
@@ -109,7 +111,6 @@ type installation struct {
 // install registers, indexes, loads and publishes the subscription; on any exit that did
 // not publish, a panic included, it takes the subscription off the socket and the index.
 func (i *installation) install(ctx context.Context) (err error) {
-	required := i.socket.required()
 	if i.resolved, err = i.socket.engine.resolve(ctx, i.request); err != nil {
 		return err
 	}
@@ -141,8 +142,8 @@ func (i *installation) install(ctx context.Context) (err error) {
 		return err
 	}
 	published = true
-	if !i.socket.accept(auth.IdentityFrom(ctx), required, func() {}) {
-		liveSubscription.markIdentityChanged() // dropped or replaced during the first read: read again
+	if !i.socket.accept(auth.IdentityFrom(ctx), i.required, func() {}) {
+		liveSubscription.markIdentityChanged() // dropped or replaced since the subscribe was identified: read again
 	}
 	return nil
 }
@@ -509,6 +510,11 @@ func (s *subscription) rerunWith(marks rerunMarks) {
 	if s.isOver() {
 		return // the socket or subscription ended during the read: nothing to report or retry
 	}
+	var refusal json.RawMessage // made before the lock: an application's error may call the engine
+	if err != nil && statusOf(err) < http.StatusInternalServerError {
+		_, body := ResponseFor(err)
+		refusal, _ = json.Marshal(body) //nolint:errchkjson // an ErrorBody always marshals
+	}
 	announce := func() {}
 	accepted := s.socket.accept(identity, required, func() {
 		switch {
@@ -517,8 +523,8 @@ func (s *subscription) rerunWith(marks rerunMarks) {
 				s.recordReadUnder(identity)
 			}
 			s.settle(next, marks.snapshot)
-		case statusOf(err) < http.StatusInternalServerError:
-			announce = s.refuse(err)
+		case refusal != nil:
+			announce = s.refuse(refusal)
 		default:
 			s.retryLater(marks)
 		}
@@ -674,13 +680,11 @@ func (s *subscription) pushContent(current, delivered *view) (PushKind, json.Raw
 	return PushListChange, payload
 }
 
-// refuse ends the subscription with an error push carrying the refusal's body. It marks the
+// refuse ends the subscription with an error push of payload, the refusal's body. It marks the
 // subscription ended and takes the last sequence number in one step, so no push can follow
 // the error. The work that takes other locks, the push included, is returned, to run once the
 // socket's lock is free.
-func (s *subscription) refuse(err error) (announce func()) {
-	_, body := ResponseFor(err)
-	payload, _ := json.Marshal(body) //nolint:errchkjson // an ErrorBody always marshals
+func (s *subscription) refuse(payload json.RawMessage) (announce func()) {
 	s.mutex.Lock()
 	if s.ended {
 		s.mutex.Unlock()

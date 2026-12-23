@@ -3,6 +3,7 @@ package livewire_test
 import (
 	"context"
 	"errors"
+	"sync"
 	"sync/atomic"
 	"testing"
 	"time"
@@ -296,4 +297,90 @@ func TestAReadThatCountsForNothingLeavesWhatItOwed(t *testing.T) {
 	bed.world.block.Store(nil)
 	close(block)
 	require.Eventually(t, func() bool { return bed.world.loads.Load() == loads+2 }, frameWait, time.Millisecond, "the record is read again")
+}
+
+func TestASubscribeUnderWayIsReadAgainUnderAnEqualIdentity(t *testing.T) {
+	bed, arm := pausable(t)
+	socket := bed.dial("ada")
+	loads := bed.world.loads.Load()
+	reached, release := arm()
+	id := socket.send(livewire.OperationSubscribe, "gadgets", nil, nil)
+	<-reached
+	bed.engine.RevalidateAll()
+	bed.waitRevalidated(1)
+	release()
+	subscribed(t, socket.response(id))
+	socket.push()
+	require.Eventually(t, func() bool { return bed.world.loads.Load() == loads+2 }, frameWait, time.Millisecond, "read again")
+}
+
+func TestARerunWhoseOwnLookupIsOvertakenCountsForNothing(t *testing.T) {
+	bed, socket := demotable(t)
+	bed.identities.fail(errors.New("down"))
+	bed.engine.RevalidateAll()
+	bed.waitRevalidated(1) // dropped, and nothing fresh yet
+	bed.identities.fail(nil)
+	hold := make(chan struct{})
+	bed.identities.hold.Store(&hold)
+	bed.world.put(gadget{ID: "a", Name: "Anchor 2", Secret: "s3cret"})
+	bed.world.change("a", "")
+	<-bed.identities.held // the re-run's own lookup read the admin
+	bed.identities.set(person("ada", roleReader))
+	bed.identities.fail(errors.New("down"))
+	bed.engine.RevalidateAll()
+	close(hold)
+	socket.noPush(100 * time.Millisecond)
+	bed.identities.fail(nil)
+	require.NotContains(t, string(socket.push().Payload), "s3cret")
+}
+
+// The lookup of the subscribe itself is overtaken: it read the admin before the call, and the
+// lookup the call asks for fails, so nobody else notices.
+func TestASubscribeWhoseOwnLookupIsOvertakenIsReadAgain(t *testing.T) {
+	bed := newTestbed(t, nil)
+	bed.identities.set(admin("ada"))
+	bed.world.put(gadget{ID: "a", Name: "Anchor", Secret: "s3cret"})
+	socket := bed.dial("ada")
+	hold := make(chan struct{})
+	bed.identities.hold.Store(&hold)
+	id := socket.send(livewire.OperationSubscribe, "gadgets", nil, nil)
+	<-bed.identities.held // read the admin
+	bed.identities.set(person("ada", roleReader))
+	bed.identities.fail(errors.New("down"))
+	bed.engine.RevalidateAll()
+	bed.waitRevalidated(1)
+	close(hold)
+	subscribed(t, socket.response(id))
+	socket.push() // the first read is the admin's
+	bed.identities.fail(nil)
+	require.NotContains(t, string(socket.push().Payload), "s3cret")
+}
+
+// callingError runs a function of the application when it is classified.
+type callingError struct{ call func() }
+
+func (e *callingError) Error() string { return "refused" }
+
+func (e *callingError) Is(target error) bool {
+	e.call()
+	return target == auth.ErrForbidden
+}
+
+func TestAnErrorThatCallsTheEngineIsClassifiedOutsideTheLock(t *testing.T) {
+	var refusing atomic.Bool
+	var once sync.Once
+	var bed *testbed
+	refusal := &callingError{call: func() { once.Do(func() { bed.engine.RevalidateAll() }) }}
+	bed = newTestbedWith(t, livewire.RegistryOptions{Tenant: func(context.Context, any) (string, error) {
+		if refusing.Load() {
+			return "", refusal
+		}
+		return "home", nil
+	}}, nil)
+	socket := bed.dial("ada")
+	subscribed(t, socket.do(livewire.OperationSubscribe, "gadgets", nil, nil))
+	socket.push()
+	refusing.Store(true)
+	bed.world.change("a", "")
+	require.Equal(t, livewire.PushError, socket.push().Kind)
 }

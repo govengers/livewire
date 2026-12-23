@@ -272,7 +272,7 @@ func TestErrorPushIsTheLastSequence(t *testing.T) {
 			}
 		}()
 		<-started
-		ending.refuse(NotFound())()
+		ending.refuse(json.RawMessage(`{"code":"not_found"}`))()
 		<-pushing
 		frames, _ := clientSocket.outbox.take()
 		require.Len(t, frames, 1)
