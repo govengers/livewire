@@ -1368,15 +1368,16 @@ export class LiveConnection {
       this.connect()
     } catch (error) {
       this.notify(() => { throw error })
-      if (this.socket === undefined && !this.ended) this.closed(1006)
+      if (this.socket === undefined && !this.ended) this.closed(1006, 1000) // a pause even at reconnectDelay 0: nothing here waits for a network
     }
   }
 
   /**
    * The network is back or the page is visible again: a waiting reconnect runs now instead of at
    * the end of its delay, and the delays start small again. After 'online' it is spread over
-   * reconnectDelay, since everybody behind one network comes back at the same moment. Two connects
-   * stay reconnectDelay apart, so a page that flips between hidden and visible adds no load. A
+   * reconnectDelay, since everybody behind one network comes back at the same moment. The
+   * added connect stays reconnectDelay behind the last one, so a page that flips between hidden
+   * and visible adds no load; the waiting one keeps its time. A
    * socket that is opening is left alone; if it fails, the next delay is a small one.
    */
   private wake(reason: WakeReason): void {
@@ -1466,9 +1467,9 @@ export class LiveConnection {
     if (this.ended) return
     this.setStatus(this.attempt === 0 ? 'connecting' : 'reconnecting')
     if (this.ended || this.socket !== undefined) return // a status listener ended it, or its request connected already
+    this.lastConnect = this.clock.now()
     const url = typeof this.options.url === 'function' ? this.options.url() : this.options.url
     const SocketClass = this.options.WebSocket ?? (globalThis.WebSocket as unknown as new (url: string) => WebSocketLike)
-    this.lastConnect = this.clock.now()
     const socket = new SocketClass(url)
     this.socket = socket
     socket.onopen = () => this.opened(socket)
@@ -1529,7 +1530,7 @@ export class LiveConnection {
    * A socket closed: every answer it owed is lost, the subscriptions and presences start over on
    * the next socket, requests queued for it wait for that socket. A 4401 ends the connection.
    */
-  private closed(code: number): void {
+  private closed(code: number, minimumDelay = 0): void {
     if (code === CloseCode.identityGone) {
       // The identity is gone: end first (everything owed fails with EndedError), then tell the application.
       this.end()
@@ -1557,7 +1558,7 @@ export class LiveConnection {
     }
     // Before the status listeners run: a request one of them makes waits for this reconnect, and one that ends the connection ends it.
     this.unwatchPage ??= watchPage((reason) => this.wake(reason))
-    this.reconnectTimer = this.clock.setTimeout(this.reconnect, this.reconnectDelay(code))
+    this.reconnectTimer = this.clock.setTimeout(this.reconnect, Math.max(minimumDelay, this.reconnectDelay(code)))
     this.setStatus('reconnecting')
   }
 
